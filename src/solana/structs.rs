@@ -158,6 +158,18 @@ pub struct SolanaMetadata {
     pub spl_transfers: Vec<SplTransfer>,
     pub recent_blockhash: String,
     pub address_table_lookups: Vec<SolanaAddressTableLookup>,
+    /// Inline resource limits and priority fee. `Some` only for v1 transactions
+    pub transaction_config: Option<SolanaTransactionConfig>,
+}
+
+/// The config a v1 transaction carries inline, in place of Compute Budget instructions.
+/// A field is `None` when the transaction does not set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolanaTransactionConfig {
+    pub priority_fee_lamports: Option<u64>,
+    pub compute_unit_limit: Option<u32>,
+    pub loaded_accounts_data_size_limit: Option<u32>,
+    pub heap_size: Option<u32>,
 }
 
 /// Describes why IDL parsing failed for an instruction.

@@ -2,21 +2,22 @@ use super::structs::{
     AccountAddress, CustomIdlConfig, IdlParseError, IdlRecord, SolTransfer, SolanaAccount,
     SolanaAddressTableLookup, SolanaInstruction, SolanaMetadata, SolanaParseResponse,
     SolanaParsedInstructionData, SolanaParsedTransaction, SolanaParsedTransactionPayload,
-    SolanaSingleAddressTableLookup, SplTransfer,
+    SolanaSingleAddressTableLookup, SolanaTransactionConfig, SplTransfer,
 };
 use crate::solana::idl_parser;
 use hex;
-use solana_sdk::{
-    hash::Hash,
-    instruction::CompiledInstruction,
-    message::{
-        v0::{Message as VersionZeroMessage, MessageAddressTableLookup},
-        Message as LegacyMessage, MessageHeader, VersionedMessage,
-    },
-    pubkey::Pubkey,
-    system_instruction::SystemInstruction,
+use solana_hash::Hash;
+use solana_message::{
+    compiled_instruction::CompiledInstruction,
+    v0::{Message as VersionZeroMessage, MessageAddressTableLookup},
+    v1, Message as LegacyMessage, MessageHeader, VersionedMessage,
 };
-use std::{collections::HashMap, error::Error};
+use solana_pubkey::Pubkey;
+use solana_system_interface::instruction::SystemInstruction;
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+};
 
 // Length of a solana signature in bytes (64 bytes long)
 pub const LEN_SOL_SIGNATURE_BYTES: usize = 64;
@@ -34,6 +35,12 @@ pub const TOKEN_PROGRAM_KEY: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
 pub const TOKEN_2022_PROGRAM_KEY: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 // Versioned transactions have a prefix of 0x80
 const V0_TRANSACTION_INDICATOR: u8 = 0x80;
+// v1 transactions have a prefix of `0x81`, included in the signed message
+const V1_TRANSACTION_INDICATOR: u8 = 0x81;
+// Max size in bytes of a serialized v1 transaction, including its signatures
+const V1_MAX_TRANSACTION_SIZE: usize = 4096;
+// Length of the fixed-size start of a v1 message: version (1), header (3), config mask (4), lifetime specifier (32), instruction count (1) and account count (1)
+const LEN_V1_FIXED_HEADER_BYTES: usize = 42;
 // A first byte with the top bit set marks a versioned message (version in the low 7 bits); a legacy message starts with its signer count, which is below 128
 const VERSIONED_MESSAGE_PREFIX: u8 = 0x80;
 
@@ -119,7 +126,7 @@ pub fn parse_transaction_with_idls(
 
 /*
 Parse Solana Transaction
-- This function takes an unsigned solana transaction hex string and parses it either as a v0 transaction or as legacy transaction (v0 transactions include Address Lookup Tables which allow more addresses to be included in a transaction by only including references to the addresses instead of the whole string)
+- This function takes an unsigned solana transaction hex string and parses it as a v1, v0 or legacy transaction (v0 transactions include Address Lookup Tables which allow more addresses to be included in a transaction by only including references to the addresses instead of the whole string)
 */
 #[allow(dead_code)] // Kept for backwards compatibility, use parse_solana_transaction_with_idls
 fn parse_solana_transaction(
@@ -147,6 +154,23 @@ fn parse_solana_transaction_with_idls(
     }
 
     let custom_idl_records = idl_parser::construct_idl_records_map(custom_idls)?;
+
+    // Check for v1 first: its signatures come last, so there is no leading signature count.
+    // `0x81` can't be a real signature count: 129 signatures exceed the 1232-byte limit.
+    if unsigned_tx_bytes[0] == V1_TRANSACTION_INDICATOR {
+        let (message, signatures) = parse_solana_v1_transaction(&unsigned_tx_bytes, full_transaction).map_err(|e| {
+            if full_transaction {
+                format!("Error parsing full transaction. If this is just a message instead of a full transaction, parse using the --message flag. Parsing Error: {e}")
+            } else {
+                format!("Error parsing message. If this is a full solana transaction with signatures or signature placeholders, parse using the --transaction flag. Parsing Error: {e}")
+            }
+        })?;
+        return Ok(SolanaTransaction {
+            message,
+            signatures,
+            custom_idl_records,
+        });
+    }
 
     if full_transaction {
         let (signatures, tx_body) = parse_signatures(&unsigned_tx_bytes)?;
@@ -176,7 +200,7 @@ fn parse_solana_transaction_with_idls(
 
 /*
 Reject Unsupported Version
-- Only legacy and v0 messages are parsed. Any other versioned prefix (v1 is 0x81) would otherwise fall through to the legacy parser and be read with the wrong layout
+- v1 is handled before this check, so only legacy and v0 messages are valid here. Any other versioned prefix would otherwise fall through to the legacy parser and be read with the wrong layout
 */
 fn reject_unsupported_version(first_byte: u8) -> Result<(), Box<dyn Error>> {
     if first_byte & VERSIONED_MESSAGE_PREFIX != 0 && first_byte != V0_TRANSACTION_INDICATOR {
@@ -238,6 +262,91 @@ fn parse_solana_v0_transaction(tx_body: &[u8]) -> Result<VersionedMessage, Box<d
         address_table_lookups,
     });
     Ok(message)
+}
+
+/*
+Parse Solana V1 Transaction
+- This function parses a v1 message, plus its trailing signatures if `full_transaction` is set
+*/
+fn parse_solana_v1_transaction(
+    bytes: &[u8],
+    full_transaction: bool,
+) -> Result<(VersionedMessage, Vec<Signature>), Box<dyn Error>> {
+    let (message_bytes, signature_bytes) = split_v1_transaction(bytes, full_transaction)?;
+    let message = v1::deserialize(&message_bytes[LEN_ARRAY_HEADER_BYTES..])
+        .map_err(|e| format!("invalid v1 message: {e}"))?;
+    let message = VersionedMessage::V1(message);
+    message
+        .sanitize()
+        .map_err(|e| format!("invalid v1 transaction: {e}"))?;
+    if message.serialize() != message_bytes {
+        return Err("noncanonical v1 message".into());
+    }
+    let signatures = signature_bytes
+        .chunks_exact(LEN_SOL_SIGNATURE_BYTES)
+        .map(<[u8]>::to_vec)
+        .collect();
+    Ok((message, signatures))
+}
+
+/*
+Split V1 Transaction
+- This function checks the v1 header limits and splits the input into message bytes and signature bytes
+- The message length is derived from the header, so truncated input and extra bytes are both rejected
+- The size limit covers the signatures, so it applies to a bare message as if its signatures were present
+*/
+#[allow(clippy::type_complexity)]
+fn split_v1_transaction(
+    bytes: &[u8],
+    full_transaction: bool,
+) -> Result<(&[u8], &[u8]), Box<dyn Error>> {
+    validate_length(bytes, LEN_V1_FIXED_HEADER_BYTES, "V1 Message Header")?;
+    let signers = usize::from(bytes[1]);
+    let readonly_signers = usize::from(bytes[2]);
+    let readonly_non_signers = usize::from(bytes[3]);
+    let instructions = usize::from(bytes[40]);
+    let accounts = usize::from(bytes[41]);
+    if !(1..=12).contains(&signers)
+        || accounts > 64
+        || accounts < signers
+        || instructions > 64
+        || readonly_signers >= signers
+        || readonly_non_signers > accounts - signers
+    {
+        return Err("invalid v1 transaction header".into());
+    }
+
+    // Bits 0 and 1 hold the two halves of the priority fee, so they must be set together
+    let mask = u32::from_le_bytes(bytes[4..8].try_into()?);
+    if mask & !0x1f != 0 || !matches!(mask & 3, 0 | 3) {
+        return Err("invalid v1 transaction config mask".into());
+    }
+
+    let instruction_headers_start = LEN_V1_FIXED_HEADER_BYTES
+        + accounts * LEN_SOL_ACCOUNT_KEY_BYTES
+        + mask.count_ones() as usize * 4;
+    let mut message_len = instruction_headers_start + instructions * 4;
+    let instruction_headers = bytes
+        .get(instruction_headers_start..message_len)
+        .ok_or("truncated v1 instruction headers")?;
+    for header in instruction_headers.chunks_exact(4) {
+        message_len +=
+            usize::from(header[1]) + usize::from(u16::from_le_bytes([header[2], header[3]]));
+    }
+
+    let signatures_len = signers * LEN_SOL_SIGNATURE_BYTES;
+    if message_len + signatures_len > V1_MAX_TRANSACTION_SIZE {
+        return Err(format!("v1 transaction exceeds {V1_MAX_TRANSACTION_SIZE} bytes").into());
+    }
+    let expected_len = if full_transaction {
+        message_len + signatures_len
+    } else {
+        message_len
+    };
+    if bytes.len() != expected_len {
+        return Err("invalid v1 message or signature length".into());
+    }
+    Ok(bytes.split_at(message_len))
 }
 
 /*
@@ -367,7 +476,7 @@ Parse Block Hash
 fn parse_block_hash(tx_body_remainder: &[u8]) -> Result<(Hash, &[u8]), Box<dyn std::error::Error>> {
     validate_length(tx_body_remainder, LEN_SOL_ACCOUNT_KEY_BYTES, "Block Hash")?;
     let hash_bytes: &[u8] = &tx_body_remainder[0..LEN_SOL_ACCOUNT_KEY_BYTES];
-    let block_hash = Hash::new(hash_bytes);
+    let block_hash = Hash::new_from_array(hash_bytes.try_into()?);
     Ok((
         block_hash,
         &tx_body_remainder[LEN_SOL_ACCOUNT_KEY_BYTES..tx_body_remainder.len()],
@@ -707,6 +816,9 @@ impl SolanaTransaction {
             VersionedMessage::Legacy(_) => {
                 Err("legacy transaction instruction account index out of bounds".into())
             }
+            VersionedMessage::V1(_) => {
+                Err("v1 transaction instruction account index out of bounds".into())
+            }
             VersionedMessage::V0(message) => {
                 let lookup_index = index - message.account_keys.len();
                 let mut num_parsed_indexes = 0;
@@ -779,7 +891,10 @@ impl SolanaTransaction {
                 let acct = SolanaAccount {
                     account_key,
                     signer: self.message.is_signer(a as usize),
-                    writable: self.message.is_maybe_writable(a as usize, None),
+                    writable: self.message.is_maybe_writable_with_reserved_addresses(
+                        a as usize,
+                        None::<&HashSet<Pubkey>>,
+                    ),
                 };
                 // push the parsed static account to both the static account array AND the combined all transaction address array
                 static_accounts.push(acct.clone());
@@ -954,6 +1069,18 @@ impl SolanaTransaction {
         }
     }
 
+    fn transaction_config(&self) -> Option<SolanaTransactionConfig> {
+        let VersionedMessage::V1(message) = &self.message else {
+            return None;
+        };
+        Some(SolanaTransactionConfig {
+            priority_fee_lamports: message.config.priority_fee,
+            compute_unit_limit: message.config.compute_unit_limit,
+            loaded_accounts_data_size_limit: message.config.loaded_accounts_data_size_limit,
+            heap_size: message.config.heap_size,
+        })
+    }
+
     fn signatures(&self) -> Result<Vec<String>, Box<dyn Error>> {
         Ok(self
             .signatures
@@ -974,6 +1101,7 @@ impl SolanaTransaction {
             instructions,
             transfers,
             spl_transfers,
+            transaction_config: self.transaction_config(),
         })
     }
 }
@@ -1394,7 +1522,7 @@ mod tests {
         }
     }
 
-    /// A versioned prefix other than v0 is an error, not a legacy message.
+    /// A versioned prefix other than v0 and v1 is an error, not a legacy message.
     #[test]
     fn unsupported_message_versions_are_rejected() {
         let legacy = LegacyMessage {
@@ -1411,7 +1539,7 @@ mod tests {
                 data: vec![1],
             }],
         };
-        let mut message_bytes = vec![0x81];
+        let mut message_bytes = vec![0x82];
         message_bytes.extend(legacy.serialize());
         for (input, full_transaction) in [
             (message_bytes.clone(), false),
@@ -1419,10 +1547,311 @@ mod tests {
         ] {
             let Err(err) = parse_solana_transaction(&hex::encode(input), full_transaction, None)
             else {
-                panic!("a v1 prefix must not parse");
+                panic!("a v2 prefix must not parse");
             };
-            assert_eq!(err.to_string(), "unsupported Solana message version 1");
+            assert_eq!(err.to_string(), "unsupported Solana message version 2");
         }
+    }
+
+    /// A v1 transaction built by solana-go, with 2 signers, 2 SOL transfers and every config field set.
+    fn v1_fixture(field: &str) -> Vec<u8> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/v1.json")).unwrap();
+        hex::decode(fixture[field].as_str().unwrap()).unwrap()
+    }
+
+    fn parse_v1(bytes: &[u8], full_transaction: bool) -> Result<SolanaTransaction, Box<dyn Error>> {
+        parse_solana_transaction(&hex::encode(bytes), full_transaction, None)
+    }
+
+    #[test]
+    fn v1_transaction_and_message_parse_to_the_same_message() {
+        let message_bytes = v1_fixture("message");
+        let signed = v1_fixture("signed");
+        let full = parse_v1(&signed, true).unwrap();
+        let message = parse_v1(&message_bytes, false).unwrap();
+        assert_eq!(full.message, message.message);
+        assert_eq!(full.message.serialize(), message_bytes);
+        assert!(message.signatures.is_empty());
+        assert_eq!(full.signatures.concat(), signed[message_bytes.len()..]);
+
+        let metadata = full.transaction_metadata().unwrap();
+        assert_eq!(metadata.signatures.len(), 2);
+        assert_eq!(metadata.transfers.len(), 2);
+        assert_eq!(metadata.transfers[0].amount, "123");
+        assert_eq!(metadata.transfers[1].amount, "456");
+        assert_eq!(metadata.transfers[0].from, metadata.account_keys[0]);
+        assert_eq!(metadata.transfers[0].to, metadata.account_keys[2]);
+        assert!(metadata.address_table_lookups.is_empty());
+        assert_eq!(
+            metadata.transaction_config,
+            Some(SolanaTransactionConfig {
+                priority_fee_lamports: Some(5000),
+                compute_unit_limit: Some(30_000),
+                loaded_accounts_data_size_limit: Some(65_536),
+                heap_size: Some(32_768),
+            })
+        );
+    }
+
+    /// The public entrypoint accepts v1, and unset config fields stay `None`.
+    #[test]
+    fn v1_unset_config_fields_are_none() {
+        let VersionedMessage::V1(mut message) =
+            parse_v1(&v1_fixture("message"), false).unwrap().message
+        else {
+            panic!("expected a v1 message");
+        };
+        message.config = v1::TransactionConfig::default();
+        let message_hex = hex::encode(VersionedMessage::V1(message).serialize());
+        let response = parse_transaction(message_hex, false, None).unwrap();
+        let metadata = response
+            .solana_parsed_transaction
+            .payload
+            .unwrap()
+            .transaction_metadata
+            .unwrap();
+        assert_eq!(
+            metadata.transaction_config,
+            Some(SolanaTransactionConfig {
+                priority_fee_lamports: None,
+                compute_unit_limit: None,
+                loaded_accounts_data_size_limit: None,
+                heap_size: None,
+            })
+        );
+    }
+
+    /// The 4096-byte limit covers the signatures, in both input modes.
+    #[test]
+    fn v1_size_limit_includes_signatures() {
+        let original_size = v1_fixture("unsigned").len();
+        let VersionedMessage::V1(mut message) =
+            parse_v1(&v1_fixture("message"), false).unwrap().message
+        else {
+            panic!("expected a v1 message");
+        };
+        let original_data_len = message.instructions[0].data.len();
+        for size in [1233, 4096, 4097] {
+            message.instructions[0].data = vec![0; size - original_size + original_data_len];
+            let message_bytes = VersionedMessage::V1(message.clone()).serialize();
+            let mut transaction = message_bytes.clone();
+            transaction.resize(size, 0);
+            assert_eq!(
+                transaction.len() - message_bytes.len(),
+                2 * LEN_SOL_SIGNATURE_BYTES
+            );
+            assert_eq!(parse_v1(&transaction, true).is_ok(), size <= 4096, "{size}");
+            assert_eq!(
+                parse_v1(&message_bytes, false).is_ok(),
+                size <= 4096,
+                "{size}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_rejects_truncated_and_extra_bytes() {
+        for (field, full_transaction) in [("unsigned", true), ("message", false)] {
+            let bytes = v1_fixture(field);
+            assert!(parse_v1(&bytes, full_transaction).is_ok());
+            assert!(parse_v1(&bytes, !full_transaction).is_err());
+            for length in 0..bytes.len() {
+                assert!(
+                    parse_v1(&bytes[..length], full_transaction).is_err(),
+                    "{field} {length}"
+                );
+            }
+            let mut extra = bytes;
+            extra.push(0);
+            assert!(parse_v1(&extra, full_transaction).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn v1_rejects_invalid_headers_and_masks() {
+        // The smallest valid envelope: 1 signer, 1 account, no config and no instructions
+        let mut valid = vec![0; LEN_V1_FIXED_HEADER_BYTES + LEN_SOL_ACCOUNT_KEY_BYTES];
+        valid[0] = V1_TRANSACTION_INDICATOR;
+        valid[1] = 1;
+        valid[41] = 1;
+        assert!(split_v1_transaction(&valid, false).is_ok());
+        for (index, value, expected) in [
+            (1, 0, "header"),
+            (1, 13, "header"),
+            (2, 1, "header"),
+            (3, 1, "header"),
+            (41, 0, "header"),
+            (40, 65, "header"),
+            (41, 65, "header"),
+            (4, 1, "config mask"),
+            (4, 2, "config mask"),
+            (4, 32, "config mask"),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[index] = value;
+            let err = split_v1_transaction(&invalid, false).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("invalid v1 transaction {expected}"),
+                "index={index}, value={value}"
+            );
+        }
+    }
+
+    /// Builds a v1 message with 1 instruction. It calls the last account, a read-only non-signer.
+    fn v1_message(signers: u8, accounts: u8) -> v1::Message {
+        v1::Message {
+            header: MessageHeader {
+                num_required_signatures: signers,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: v1::TransactionConfig::default(),
+            lifetime_specifier: Hash::new_unique(),
+            account_keys: (0..accounts).map(|_| Pubkey::new_unique()).collect(),
+            instructions: vec![CompiledInstruction {
+                program_id_index: accounts - 1,
+                accounts: vec![0],
+                data: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn v1_accepts_maximum_header_counts() {
+        let mut message = v1_message(12, 64);
+        message.instructions = vec![message.instructions[0].clone(); 64];
+        let bytes = VersionedMessage::V1(message).serialize();
+        let metadata = parse_v1(&bytes, false)
+            .unwrap()
+            .transaction_metadata()
+            .unwrap();
+        assert_eq!(metadata.account_keys.len(), 64);
+        assert_eq!(metadata.instructions.len(), 64);
+    }
+
+    #[test]
+    fn v1_rejects_messages_that_fail_sanitization() {
+        let valid = v1_message(1, 3);
+        let mut account_out_of_range = valid.clone();
+        account_out_of_range.instructions[0].accounts = vec![3];
+        let mut program_out_of_range = valid.clone();
+        program_out_of_range.instructions[0].program_id_index = 3;
+        let mut duplicate_account = valid.clone();
+        duplicate_account.account_keys[1] = duplicate_account.account_keys[0];
+        let mut unaligned_heap = valid.clone();
+        unaligned_heap.config.heap_size = Some(32 * 1024 + 1);
+
+        let parse = |message| parse_v1(&VersionedMessage::V1(message).serialize(), false);
+        assert!(parse(valid).is_ok());
+        for (case, message) in [
+            ("account out of range", account_out_of_range),
+            ("program out of range", program_out_of_range),
+            ("duplicate account", duplicate_account),
+            ("unaligned heap size", unaligned_heap),
+        ] {
+            let err = parse(message).unwrap_err().to_string();
+            assert!(err.contains("invalid v1 transaction: "), "{case}: {err}");
+        }
+    }
+
+    #[test]
+    fn transaction_config_is_none_before_v1() {
+        let v1 = v1_message(1, 2);
+        for message in [
+            VersionedMessage::Legacy(LegacyMessage {
+                header: v1.header,
+                account_keys: v1.account_keys.clone(),
+                recent_blockhash: Hash::default(),
+                instructions: v1.instructions.clone(),
+            }),
+            VersionedMessage::V0(VersionZeroMessage {
+                header: v1.header,
+                account_keys: v1.account_keys.clone(),
+                recent_blockhash: Hash::default(),
+                instructions: v1.instructions.clone(),
+                address_table_lookups: vec![],
+            }),
+        ] {
+            let parsed =
+                parse_solana_transaction(&hex::encode(message.serialize()), false, None).unwrap();
+            assert_eq!(
+                parsed.transaction_metadata().unwrap().transaction_config,
+                None
+            );
+        }
+    }
+
+    /// `CreateAccountAllowPrefund` parses but is not listed in `transfers`, like `CreateAccount`.
+    #[test]
+    fn create_account_allow_prefund_is_not_a_transfer() {
+        let system_program = Pubkey::new_from_array([0; 32]);
+        let data = bincode::serialize(&SystemInstruction::CreateAccountAllowPrefund {
+            lamports: 5,
+            space: 0,
+            owner: Pubkey::new_unique(),
+        })
+        .unwrap();
+        assert_eq!(data[..4], 13u32.to_le_bytes());
+        let message = VersionedMessage::Legacy(LegacyMessage {
+            header: MessageHeader {
+                num_required_signatures: 2,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            account_keys: vec![Pubkey::new_unique(), Pubkey::new_unique(), system_program],
+            recent_blockhash: Hash::new_unique(),
+            instructions: vec![CompiledInstruction {
+                program_id_index: 2,
+                accounts: vec![1, 0],
+                data,
+            }],
+        });
+        let parsed =
+            parse_solana_transaction(&hex::encode(message.serialize()), false, None).unwrap();
+        let metadata = parsed.transaction_metadata().unwrap();
+        assert_eq!(metadata.instructions.len(), 1);
+        assert!(metadata.transfers.is_empty());
+    }
+
+    /// IDL parsing reads v1 instruction data larger than a whole legacy transaction.
+    #[test]
+    fn v1_idl_parsing_accepts_data_over_1232_bytes() {
+        let program = Pubkey::new_unique();
+        let idl = r#"{"instructions":[{"name":"write","discriminator":[1,2,3,4,5,6,7,8],"accounts":[],"args":[{"name":"data","type":"bytes"}]}],"types":[]}"#;
+        let payload = vec![7u8; 3000];
+        let mut data = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        data.extend(3000u32.to_le_bytes());
+        data.extend(&payload);
+        let message = VersionedMessage::V1(v1::Message {
+            header: MessageHeader {
+                num_required_signatures: 1,
+                num_readonly_signed_accounts: 0,
+                num_readonly_unsigned_accounts: 1,
+            },
+            config: v1::TransactionConfig::default(),
+            lifetime_specifier: Hash::new_unique(),
+            account_keys: vec![Pubkey::new_unique(), program],
+            instructions: vec![CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![],
+                data,
+            }],
+        });
+        let idls = HashMap::from([(program.to_string(), (idl.to_string(), true))]);
+        let parsed =
+            SolanaTransaction::new(&hex::encode(message.serialize()), false, Some(idls)).unwrap();
+        let instruction = parsed
+            .transaction_metadata()
+            .unwrap()
+            .instructions
+            .remove(0);
+        assert_eq!(instruction.idl_parse_error, None);
+        assert_eq!(
+            instruction.parsed_instruction.unwrap().instruction_name,
+            "write"
+        );
     }
 
     /// A full transaction that ends after its signatures is an error, not an

@@ -46,11 +46,11 @@ const IDL_INST_DEFAULT_DISC_LEN: usize = 8;
 /*
     SIZE CONSTRAINTS: The below constants are configurable value thresholds to guard against maliciously formatted IDL's
     - MAX_DEFINED_TYPE_DEPTH: For solana IDL defined types, this value defines the max depth for defined types within defined types during the type resolution process
-    - MAX_CURSOR_LENGTH: This is the max length of a cursor that's allowed for IDL parsing (currently set to 1232 bytes which is the max size of a serialized solana transaction)
+    - MAX_CURSOR_LENGTH: This is the max length of a cursor that's allowed for IDL parsing (currently set to 4096 bytes which is the max size of a serialized solana transaction)
     - MAX_ALLOC_PER_CURSOR_LENGTH: This is the max memory allocation per byte in the cursor, which is currently set at 24 bytes which is the typical heap allocation overhead for pointers
 */
 const MAX_DEFINED_TYPE_DEPTH: usize = 10; // Max depth for defined types
-const MAX_CURSOR_LENGTH: usize = 1232; // Max size in bytes of a serialized Solana transaction
+const MAX_CURSOR_LENGTH: usize = 4096; // Max size in bytes of a serialized Solana transaction
 const MAX_ALLOC_PER_CURSOR_LENGTH: usize = 24; // Typical heap allocation overhead for pointers
 
 /// Constructs a mapping from program_id to IdlRecord for all built-in IDLs.
@@ -297,7 +297,7 @@ impl<'a> TypeResolver<'a> {
         for ty in &idl.types {
             if type_cache.contains_key(&ty.name) {
                 return Err(
-                    format!("multiple types with the same name detected: {}", &ty.name).into(),
+                    format!("multiple types with the same name detected: {}", ty.name).into(),
                 );
             }
             type_cache.insert(ty.name.clone(), ty);
