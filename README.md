@@ -11,8 +11,10 @@ cargo build
 ## Usage
 
 The Solana transaction parser accepts hex string inputs of two types: 
-- Messages: the "message" portion of the Solana transaction, which is the payload that gets signed by signers, NOT including the compact array of Signatures that comes at the beginning of a full Solana transaction
-- Full transactions: this includes both the message, as well as the compact array of signatures (or a placeholder array with zero-signatures) at the beginning
+- Messages: the "message" portion of the Solana transaction, which is the payload that gets signed by signers, NOT including the Signatures of a full Solana transaction
+- Full transactions: this includes both the message, as well as the signatures (or zero-signature placeholders). They come before the message in legacy and v0 transactions, and after it in v1 transactions
+
+Legacy, v0 and v1 transactions are supported.
 
 To use the parser include the hex string of EITHER a Solana transaction message or a full Solana transaction. You MUST also include the corresponding flag: --message or --transaction. You must include exactly one of these flags.
 
@@ -140,6 +142,10 @@ There is a top level array called `Transfers`. This does not map 1 to 1 to an ab
 Similar to `Transfers`, there is a top level array called `SPL Transfers`. This is a custom abstraction for user-friendliness that represents all instructions within the instruction list of a transaction that are SPL token transfers (it includes calls to the `Transfer` and `TransferChecked` instructions on the Solana Token Program and Solana Token 2022 Program as well as the `TransferCheckedWithFee` instruction on the Token 2022 Program). It includes all relevant information to SPL transfers like the sending token account, receiving token account, the signing authority of the sender, the mint account key of the token being transferred etc. 
 
 Note: For some SPL transfers, some of the fields may be unused. This is because the three different SPL transfer instructions that are supported, require different levels of information in the instruction call.
+
+### Transaction Config
+
+v1 transactions carry their priority fee (in lamports), compute unit limit, loaded accounts data size limit and heap size inline, instead of in Compute Budget instructions. `Transaction Config` shows these values, with `None` for each one the transaction does not set. It is absent for legacy and v0 transactions.
 
 ### Address table lookups
 

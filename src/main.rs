@@ -182,6 +182,9 @@ fn print_parsed_transaction(transaction_payload: SolanaParsedTransactionPayload)
             "    Address Table Lookups: {:?}",
             metadata.address_table_lookups
         );
+        if let Some(config) = metadata.transaction_config {
+            println!("    Transaction Config: {:?}", config);
+        }
     }
 }
 
